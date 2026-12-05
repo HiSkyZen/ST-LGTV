@@ -198,10 +198,10 @@ local function parse_response(device, payload)
   for key, value in pairs(payload) do
   
     if key == 'state' then
-      if (value == 'Suspend') or (value == 'Request Suspend') then
-        device:emit_event(capabilities.switch.switch('off'))
-      else
+      if value == 'Active' then
         device:emit_event(capabilities.switch.switch('on'))
+      else
+        device:emit_event(capabilities.switch.switch('off'))
       end
       
     elseif key == 'volume' then
@@ -342,136 +342,143 @@ local function handshake_lgtv(device)
 end
 
 
+-- A sleeping TV may be unreachable via WebSocket but still wakeable over LAN.
+local function wol_is_configured(device)
+  local mac = device.preferences.macaddr
+  local bcast = device.preferences.bcastaddr
+  if type(mac) ~= 'string' or type(bcast) ~= 'string' then; return false; end
+  local valid_mac = mac:match('^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$') or
+                    mac:match('^%x%x%-%x%x%-%x%x%-%x%x%-%x%x%-%x%x$')
+  if not valid_mac then; return false; end
+  local a, b, c, d, port = bcast:match('^(%d+)%.(%d+)%.(%d+)%.(%d+):(%d+)$')
+  if not a then; return false; end
+  for _, octet in ipairs({a, b, c, d}) do
+    if tonumber(octet) > 255 then; return false; end
+  end
+  port = tonumber(port)
+  return port >= 1 and port <= 65535
+end
+
+local function update_availability(device)
+  if device:get_field('ws_client') or wol_is_configured(device) then
+    device:online()
+  else
+    device:offline()
+  end
+end
+
+local function reconnect_later(device, delay)
+  local oldtimer = device:get_field('retrytimer')
+  if oldtimer then; thisDriver:cancel_timer(oldtimer); end
+  local timer = thisDriver:call_with_delay(delay or 15, function()
+    device:set_field('retrytimer', nil)
+    if not device:get_field('ws_client') then; init_connection(device); end
+  end)
+  device:set_field('retrytimer', timer)
+end
+
+local function connection_lost(device, sock, reason)
+  -- Ignore late events from a replaced socket.
+  if device:get_field('ws_sock') ~= sock then; return; end
+  log.warn(string.format('%s: WebSocket disconnected: %s', device.label, reason))
+  device:set_field('ws_client', nil)
+  device:set_field('ws_sock', nil)
+  device:set_field('lastping', nil)
+  if sock then
+    thisDriver:unregister_channel_handler(sock)
+    pcall(function() sock:close() end)
+  end
+  device:emit_event(capabilities.switch.switch('off'))
+  device:emit_event(cap_status.status('Connect retry...'))
+  update_availability(device)
+  reconnect_later(device, 15)
+end
+
 local function pingmonitor()
 
   log.debug('Checking last pings...')
-
   local devicelist = thisDriver:get_devices()
-  
   for _, device in ipairs(devicelist) do
-  
     if device:get_field('ws_client') then
-    
-      local time_since_last_ping = socket.gettime() - device:get_field('lastping')
-    
-      if (time_since_last_ping) > 60 then
-      
-        log.warn(string.format('%s has not pinged in %s seconds', device.label, time_since_last_ping))
-        
-        device:offline()
-        device:set_field('ws_client', nil)
-        local sock = device:get_field('ws_sock')
-        device:set_field('ws_sock', nil)
-        thisDriver:unregister_channel_handler(sock)
-        
-        device.thread:queue_event(init_connection, device)
-        
+      local time_since_last_ping = socket.gettime() - (device:get_field('lastping') or 0)
+      if time_since_last_ping > 60 then
+        connection_lost(device, device:get_field('ws_sock'), 'Ping timeout')
       end
     end
   end
 
 end
 
-
 -- Initialize hub connection
 function init_connection(device)
 
+  if device:get_field('ws_client') then; return; end
   local wssaddr = device:get_field('WSSaddr')
   log.debug ('Retrieved device address:', wssaddr)
-
   device:emit_event(capabilities.switch.switch('off'))
 
-  local uri = 'wss://' .. wssaddr
-  --local uri = 'ws://' .. wssaddr
-  
-  log.info (string.format('Initializing %s at %s', device.label, uri))
-
-  local client = ws.client.sync({timeout=2})
-          
-  if not client then
-    log.error ('Failed to create websocket client')
+  if not wssaddr then
+    log.error ('Cannot connect: TV address is missing')
+    update_availability(device)
     return
   end
-  
+
+  local uri = 'wss://' .. wssaddr
+  log.info (string.format('Initializing %s at %s', device.label, uri))
+  local client = ws.client.sync({timeout=2})
+  if not client then
+    log.error ('Failed to create websocket client')
+    update_availability(device)
+    reconnect_later(device, 15)
+    return
+  end
+
   local ok, code, headers, sock = client:connect(uri,'echo', SSL_PARMS)
-  --local ok, code, headers, sock = client:connect(uri,'echo')
-  
   log.info (string.format('%s: WS Connect returned: ok=%s, code=%s, headers=%s', device.label, ok, code, headers))
-  
   if not ok then
     log.error ('Could not connect:', code)
     log.info(string.format('%s: WS Connect will retry in 15 seconds', device.label))
     device:emit_event(cap_status.status('Connect retry (' .. wssaddr .. ')'))
-    --device:offline()
-    local retrytimer = thisDriver:call_with_delay(15, function()
-        init_connection(device)
-      end)
-    device:set_field('retrytimer', retrytimer)
+    update_availability(device)
+    reconnect_later(device, 15)
     return
   end
-  
-  -- Get here if connected successfully
-  device:online()
-  device:emit_event(cap_status.status('Connected'))
-  
-  device:set_field('retrytimer', nil)
+
+  -- The TV's power-state response, not the WoL packet or socket, confirms ON.
   device:set_field('ws_client', client)
   device:set_field('ws_sock', sock)
+  device:set_field('lastping', socket.gettime())
+  local retrytimer = device:get_field('retrytimer')
+  if retrytimer then; thisDriver:cancel_timer(retrytimer); end
+  device:set_field('retrytimer', nil)
+  update_availability(device)
+  device:emit_event(cap_status.status('Connected'))
 
   thisDriver:register_channel_handler(sock, function ()
       local payload, opcode, c, d, err = client:receive()
-      
       log.debug (string.format('Received opcode=%s, c=%s, d=%s, err=%s', opcode, c, d, err))
-      
-      if opcode ~= PING_FRAME then
-        
-        if opcode == TEXT_FRAME then
-          log.debug ('WS Receive TEXT frame payload')
-          log.debug (payload)
-          handle_response_frame(device, payload)
-          
-        elseif opcode == CONNECTED_CLOSE_FRAME then
-          log.warn ('Connection has been closed by request')
-          device:emit_event(cap_status.status('Connection closed'))
-          thisDriver:unregister_channel_handler(sock)
-          sock:close()
-          device:emit_event(capabilities.switch.switch('off'))
-          return
-        end
-        
-      else
-        client:send(payload, PONG_FRAME)
+      if opcode and not err then
         device:set_field('lastping', socket.gettime())
       end
-      
-      if err then
-      
-        if err == 'closed' then
-          log.warn ('Connection has been closed')
-          device:emit_event(capabilities.switch.switch('off'))
-        else
-          log.error ('Receive error:', err)
-          device:offline()
-        end
-        
-        device:set_field('ws_client', nil)
-        device:set_field('ws_sock', nil)
-        thisDriver:unregister_channel_handler(sock)
-        device:emit_event(cap_status.status('Connect retry...'))
-        log.info(string.format('%s: WS Re-Connect attempt in 15 seconds', device.label))
-        local retrytimer = thisDriver:call_with_delay(15, function()
-            init_connection(device)
-          end)
-        device:set_field('retrytimer', retrytimer)
+      if opcode == TEXT_FRAME then
+        log.debug ('WS Receive TEXT frame payload')
+        log.debug (payload)
+        handle_response_frame(device, payload)
+      elseif opcode == CONNECTED_CLOSE_FRAME then
+        connection_lost(device, sock, 'Close frame')
         return
-        
+      elseif opcode == PING_FRAME then
+        client:send(payload, PONG_FRAME)
+      end
+      if err then
+        connection_lost(device, sock, err)
+        return
       end
     end)
- 
-  handshake_lgtv(device)
-  
-end
 
+  handshake_lgtv(device)
+
+end
 
 local function shutdown_device(driver, device, msg)
 
@@ -540,16 +547,30 @@ end
 local function handle_switch(driver, device, command)
 
   log.debug ('Switch changed to', command.command)
-  device:emit_event(capabilities.switch.switch(command.command))
-  
   if command.command == 'on' then
-     wol.do_wakeonlan(device.preferences.macaddr, device.preferences.bcastaddr)
+    if not wol_is_configured(device) then
+      log.warn ('Cannot wake TV: valid WoL MAC and broadcast preferences are required')
+      device:emit_event(cap_status.status('WoL not configured'))
+      return
+    end
+
+    -- Wake via UDP even without WebSocket; do not report ON optimistically.
+    wol.do_wakeonlan(device.preferences.macaddr, device.preferences.bcastaddr)
+    if not device:get_field('ws_client') then
+      reconnect_later(device, 3)
+    else
+      driver:call_with_delay(5, function()
+        if device:get_field('ws_client') then
+          send_command(device, build_messsage("request", "ssap://com.webos.service.tvpower/power/getPowerState"))
+        end
+      end)
+    end
   else
+    device:emit_event(capabilities.switch.switch('off'))
     send_command(device, build_messsage("request", "ssap://system/turnOff"))
   end
-  
-end
 
+end
 
 local function _handle_volume(device, command)
 
@@ -687,6 +708,8 @@ local function device_init(driver, device)
   initialized = true
 
   devices_inited = devices_inited + 1
+
+  update_availability(device)
   
   if not device:get_field('ws_client') then
     device.thread:queue_event(init_connection, device)
@@ -782,6 +805,7 @@ local function handler_infochanged (driver, device, event, args)
     end
   end
   
+  update_availability(device)
 end
 
 
